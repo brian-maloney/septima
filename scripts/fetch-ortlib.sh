@@ -5,6 +5,17 @@
 # (internal/ortlib/lib/<dest_name>). Skips the download if that file is
 # already present.
 #
+# If the GitHub download fails, falls back to the official `onnxruntime`
+# wheel on PyPI for the same version: each platform wheel ships the same
+# standalone C-API library (onnxruntime/capi/libonnxruntime.*, or
+# onnxruntime.dll), with no dependency on the Python bindings. The wheel is
+# checked against the sha256 PyPI publishes for it. This keeps CI and
+# releases working when the upstream GitHub repo/releases are unavailable.
+# Needs python3 (or python) to read PyPI's JSON index, plus unzip.
+#
+# SEPTIMA_ORTLIB_SOURCE=github|pypi forces a single source (default: try
+# github, then pypi).
+#
 # Usage: scripts/fetch-ortlib.sh [GOOS] [GOARCH]
 # Defaults to `go env GOOS`/`go env GOARCH`, i.e. the host platform — the
 # right choice for local dev and for CI jobs that build natively (this repo
@@ -30,24 +41,32 @@ case "$goos/$goarch" in
     inner_dir="onnxruntime-osx-arm64-$version"
     inner_lib="lib/libonnxruntime.$version.dylib"
     dest_name="libonnxruntime-darwin-arm64-$version.dylib"
+    wheel_plat="macosx_[0-9_]+_arm64"
+    wheel_lib="onnxruntime/capi/libonnxruntime.$version.dylib"
     ;;
   linux/amd64)
     asset="onnxruntime-linux-x64-$version.tgz"
     inner_dir="onnxruntime-linux-x64-$version"
     inner_lib="lib/libonnxruntime.so.$version"
     dest_name="libonnxruntime-linux-amd64-$version.so"
+    wheel_plat="manylinux_[0-9_]+_x86_64"
+    wheel_lib="onnxruntime/capi/libonnxruntime.so.$version"
     ;;
   linux/arm64)
     asset="onnxruntime-linux-aarch64-$version.tgz"
     inner_dir="onnxruntime-linux-aarch64-$version"
     inner_lib="lib/libonnxruntime.so.$version"
     dest_name="libonnxruntime-linux-arm64-$version.so"
+    wheel_plat="manylinux_[0-9_]+_aarch64"
+    wheel_lib="onnxruntime/capi/libonnxruntime.so.$version"
     ;;
   windows/amd64)
     asset="onnxruntime-win-x64-$version.zip"
     inner_dir="onnxruntime-win-x64-$version"
     inner_lib="lib/onnxruntime.dll"
     dest_name="onnxruntime-windows-amd64-$version.dll"
+    wheel_plat="win_amd64"
+    wheel_lib="onnxruntime/capi/onnxruntime.dll"
     ;;
   *)
     echo "fetch-ortlib: no embedded ONNX Runtime build for $goos/$goarch — cmd/septima falls back to on-disk/SEPTIMA_ORT_LIB discovery on this platform, nothing to do" >&2
@@ -66,18 +85,82 @@ mkdir -p "$dest_dir"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 
-url="https://github.com/microsoft/onnxruntime/releases/download/v$version/$asset"
-echo "fetch-ortlib: downloading $asset for $goos/$goarch" >&2
-case "$asset" in
-  *.tgz)
-    curl -fsSL "$url" | tar xz -C "$work"
+sha256_of() {
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$1" | awk '{print $1}'
+  else
+    shasum -a 256 "$1" | awk '{print $1}'
+  fi
+}
+
+# Each fetcher writes the library to "$work/lib" and returns non-zero on any
+# failure. (They're called from `if` conditions, where `set -e` is inactive,
+# so every step checks its own status.)
+fetch_github() {
+  local url="https://github.com/microsoft/onnxruntime/releases/download/v$version/$asset"
+  echo "fetch-ortlib: downloading $asset for $goos/$goarch from GitHub" >&2
+  curl -fsSL -o "$work/$asset" "$url" || return 1
+  case "$asset" in
+    *.tgz) tar xzf "$work/$asset" -C "$work" || return 1 ;;
+    *.zip) unzip -q "$work/$asset" -d "$work" || return 1 ;;
+  esac
+  cp "$work/$inner_dir/$inner_lib" "$work/lib"
+}
+
+fetch_pypi() {
+  local py
+  py="$(command -v python3 || command -v python)" || {
+    echo "fetch-ortlib: PyPI fallback needs python3 or python on PATH" >&2
+    return 1
+  }
+  echo "fetch-ortlib: looking up onnxruntime $version wheel for $goos/$goarch on PyPI" >&2
+  curl -fsSL -o "$work/pypi.json" "https://pypi.org/pypi/onnxruntime/$version/json" || return 1
+  # Any CPython wheel for the platform carries the same C-API library; skip
+  # free-threaded (cpXYt) builds and take the newest remaining one.
+  local pick wheel_url wheel_sha
+  pick="$("$py" - "$work/pypi.json" "$wheel_plat" <<'PY'
+import json, re, sys
+data = json.load(open(sys.argv[1]))
+rx = re.compile(r"-cp(\d+)-cp\d+-" + sys.argv[2] + r"\.whl$")
+best = None
+for u in data["urls"]:
+    m = rx.search(u["filename"])
+    if m and (best is None or int(m.group(1)) > best[0]):
+        best = (int(m.group(1)), u["url"], u["digests"]["sha256"])
+if best:
+    print(best[1], best[2])
+PY
+)" || return 1
+  if [[ -z "$pick" ]]; then
+    echo "fetch-ortlib: no onnxruntime $version wheel on PyPI matches $wheel_plat" >&2
+    return 1
+  fi
+  read -r wheel_url wheel_sha <<<"$pick"
+  echo "fetch-ortlib: downloading ${wheel_url##*/}" >&2
+  curl -fsSL -o "$work/ort.whl" "$wheel_url" || return 1
+  local got
+  got="$(sha256_of "$work/ort.whl")"
+  if [[ "$got" != "$wheel_sha" ]]; then
+    echo "fetch-ortlib: sha256 mismatch for ${wheel_url##*/} (got $got, PyPI says $wheel_sha)" >&2
+    return 1
+  fi
+  unzip -q -o "$work/ort.whl" "$wheel_lib" -d "$work/wheel" || return 1
+  cp "$work/wheel/$wheel_lib" "$work/lib"
+}
+
+source="${SEPTIMA_ORTLIB_SOURCE:-auto}"
+case "$source" in
+  github) fetch_github || { echo "fetch-ortlib: GitHub download failed" >&2; exit 1; } ;;
+  pypi)   fetch_pypi   || { echo "fetch-ortlib: PyPI download failed" >&2; exit 1; } ;;
+  auto)
+    if ! fetch_github; then
+      echo "fetch-ortlib: GitHub download failed, falling back to PyPI" >&2
+      fetch_pypi || { echo "fetch-ortlib: PyPI fallback failed too" >&2; exit 1; }
+    fi
     ;;
-  *.zip)
-    curl -fsSL -o "$work/ort.zip" "$url"
-    unzip -q "$work/ort.zip" -d "$work"
-    ;;
+  *) echo "fetch-ortlib: SEPTIMA_ORTLIB_SOURCE must be github, pypi or unset (got '$source')" >&2; exit 1 ;;
 esac
 
-cp "$work/$inner_dir/$inner_lib" "$dest"
+cp "$work/lib" "$dest"
 echo "fetch-ortlib: wrote $dest" >&2
 echo "$dest"

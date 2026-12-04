@@ -116,7 +116,12 @@ strict is the honest end-to-end number. Report both when comparing runs.
 - `models/*.onnx` and `internal/ortlib/lib/*` are **not** tracked in git —
   they're fetched by `scripts/fetch-models.sh` / `scripts/fetch-ortlib.sh`
   (models pinned by tag+sha256 in `models/MODELS_VERSION`, ORT lib pulled
-  straight from the upstream onnxruntime GitHub release). Run both before
+  straight from the upstream onnxruntime GitHub release, or — if that
+  download fails — extracted from the sha256-checked `onnxruntime` wheel on
+  PyPI; force one with `SEPTIMA_ORTLIB_SOURCE=github|pypi`). The two sources
+  are different builds of the same version (the PyPI dylib is smaller), but
+  produced identical benchmark/tanktests results when the fallback was
+  added. Run both before
   `go build`/`go test` on a fresh clone, or the build will fail (models) or
   `go:embed` will fail (ORT lib on the platforms it's embedded for). This
   replaced Git LFS, which was burning the free GitHub LFS bandwidth quota on
