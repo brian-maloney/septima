@@ -51,7 +51,8 @@ Runtime shared library) aren't checked into git — they're fetched on demand:
 scripts/fetch-models.sh   # models/panel.onnx, models/digits.onnx — from the
                            # GitHub release pinned in models/MODELS_VERSION
 scripts/fetch-ortlib.sh   # ONNX Runtime shared lib for the host platform —
-                           # from the upstream onnxruntime GitHub release
+                           # from the upstream onnxruntime GitHub release,
+                           # falling back to the PyPI onnxruntime wheel
 ```
 
 Run both before `go build`/`go test`; CI does the same (see

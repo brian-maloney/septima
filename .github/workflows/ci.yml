@@ -8,7 +8,10 @@ on:
 
 jobs:
   build-test:
-    runs-on: macos-latest
+    # arm64 Linux: same CPU architecture as the Apple Silicon dev machines, so
+    # ORT float results (and the exact-match fixture tests) should match more
+    # closely than on x86-64, without macOS runner cost/queueing.
+    runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v7
 
@@ -18,7 +21,12 @@ jobs:
 
       - name: Fetch ONNX Runtime library
         id: ortlib
-        run: echo "path=$(scripts/fetch-ortlib.sh)" >> "$GITHUB_OUTPUT"
+        # Assign first, then echo: `echo "path=$(...)"` discards the script's
+        # exit status, so a failed download would pass this step and only
+        # surface later as a confusing go:embed "no matching files" error.
+        run: |
+          path="$(scripts/fetch-ortlib.sh)"
+          echo "path=$path" >> "$GITHUB_OUTPUT"
 
       - name: Fetch model weights
         run: scripts/fetch-models.sh
