@@ -11,7 +11,9 @@
 # onnxruntime.dll), with no dependency on the Python bindings. The wheel is
 # checked against the sha256 PyPI publishes for it. This keeps CI and
 # releases working when the upstream GitHub repo/releases are unavailable.
-# Needs python3 (or python) to read PyPI's JSON index, plus unzip.
+# Needs python3 (or python) to read PyPI's JSON index. Zip archives are
+# extracted with unzip, or with Python where unzip isn't installed (GitHub's
+# Windows runner images don't reliably have it).
 #
 # SEPTIMA_ORTLIB_SOURCE=github|pypi forces a single source (default: try
 # github, then pypi).
@@ -93,6 +95,20 @@ sha256_of() {
   fi
 }
 
+# extract_zip ARCHIVE MEMBER DEST_DIR
+extract_zip() {
+  if command -v unzip >/dev/null 2>&1; then
+    unzip -q -o "$1" "$2" -d "$3"
+    return
+  fi
+  local py
+  py="$(command -v python3 || command -v python)" || {
+    echo "fetch-ortlib: extracting ${1##*/} needs unzip, python3 or python on PATH" >&2
+    return 1
+  }
+  "$py" -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[1]).extract(sys.argv[2], sys.argv[3])' "$1" "$2" "$3"
+}
+
 # Each fetcher writes the library to "$work/lib" and returns non-zero on any
 # failure. (They're called from `if` conditions, where `set -e` is inactive,
 # so every step checks its own status.)
@@ -102,7 +118,7 @@ fetch_github() {
   curl -fsSL -o "$work/$asset" "$url" || return 1
   case "$asset" in
     *.tgz) tar xzf "$work/$asset" -C "$work" || return 1 ;;
-    *.zip) unzip -q "$work/$asset" -d "$work" || return 1 ;;
+    *.zip) extract_zip "$work/$asset" "$inner_dir/$inner_lib" "$work" || return 1 ;;
   esac
   cp "$work/$inner_dir/$inner_lib" "$work/lib"
 }
@@ -144,7 +160,7 @@ PY
     echo "fetch-ortlib: sha256 mismatch for ${wheel_url##*/} (got $got, PyPI says $wheel_sha)" >&2
     return 1
   fi
-  unzip -q -o "$work/ort.whl" "$wheel_lib" -d "$work/wheel" || return 1
+  extract_zip "$work/ort.whl" "$wheel_lib" "$work/wheel" || return 1
   cp "$work/wheel/$wheel_lib" "$work/lib"
 }
 
