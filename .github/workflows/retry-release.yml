@@ -1,0 +1,72 @@
+name: Retry release
+
+# GitHub sometimes can't allocate a hosted runner (macOS arm64 in particular)
+# and cancels the job after ~15 minutes, which blocks the whole release. This
+# re-runs such a Release run until it gets its runners. Any other failure, or
+# a manual cancel, is left alone.
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: ID of the Release run to keep retrying
+        required: true
+
+permissions:
+  actions: write # re-run jobs
+  checks: read # read the "not acquired by Runner" annotation
+
+# One retrier per Release run: it loops itself, so an event from one of its own
+# re-runs just queues behind it and finds nothing left to do (or carries on if
+# the first one hit its time limit).
+concurrency:
+  group: retry-release-${{ inputs.run_id || github.event.workflow_run.id }}
+
+jobs:
+  retry:
+    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Re-run while GitHub has no runner
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ inputs.run_id || github.event.workflow_run.id }}
+          MAX_ATTEMPTS: 40 # GitHub refuses re-runs past 50
+          DRY_RUN: ""
+        run: |
+          [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "bad run ID"; exit 1; }
+          run="repos/$REPO/actions/runs/$RUN_ID"
+          while :; do
+            read -r workflow status conclusion attempt < <(gh api "$run" \
+              --jq '"\(.path | split("@")[0] | split("/")[-1]) \(.status) \(.conclusion) \(.run_attempt)"') || true
+            if [[ -z "$status" ]]; then echo "API error, trying again"; sleep 60; continue; fi
+            if [[ "$workflow" != release.yml ]]; then echo "not a Release run ($workflow)"; exit 1; fi
+            if [[ "$status" != completed ]]; then sleep 60; continue; fi
+            if [[ "$conclusion" == success ]]; then echo "attempt $attempt succeeded"; exit 0; fi
+
+            jobs="$(gh api --paginate "$run/jobs" \
+              --jq '.jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .id')" || { sleep 60; continue; }
+            [[ -n "$jobs" ]] || { echo "no failed jobs found"; exit 1; }
+            for job in $jobs; do
+              notes="$(gh api "repos/$REPO/check-runs/$job/annotations" --jq '.[].message')" || { sleep 60; continue 2; }
+              if [[ "$notes" != *"not acquired by Runner"* ]]; then
+                echo "::error::Job $job failed for a reason other than runner capacity; not retrying"
+                exit 1
+              fi
+            done
+
+            if (( attempt >= MAX_ATTEMPTS )); then
+              echo "::error::Still no runner after $attempt attempts"
+              exit 1
+            fi
+            echo "attempt $attempt got no runner, re-running"
+            [[ -z "$DRY_RUN" ]] || exit 0
+            sleep 120
+            gh run rerun "$RUN_ID" --failed --repo "$REPO"
+            sleep 60
+          done
