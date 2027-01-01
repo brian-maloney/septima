@@ -3,7 +3,7 @@
 #   python3 -m venv training/.venv && source training/.venv/bin/activate
 #   pip install -r training/requirements.txt
 ultralytics>=8.4.253
-onnx>=1.23.2
+onnx>=1.24.0
 onnxruntime>=1.32.0
 opencv-python-headless>=5.1.0.95
 pillow>=13.0.0
